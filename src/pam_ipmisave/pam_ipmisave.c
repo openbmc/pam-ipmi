@@ -15,7 +15,9 @@
 */
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,7 +158,8 @@ int encrypt_decrypt_data(const pam_handle_t *pamh, int isencrypt,
 	size_t outlen = 0;
 
 	if (cipher == NULL || key == NULL || iv == NULL || inbytes == NULL ||
-	    outbytes == NULL || mac == NULL || inbyteslen == 0 ||
+	    outbytes == NULL || outbyteslen == NULL || mac == NULL ||
+	    maclen == NULL || inbyteslen == 0 || inbyteslen > INT_MAX ||
 	    EVP_CIPHER_key_length(cipher) > keylen ||
 	    EVP_CIPHER_iv_length(cipher) > ivlen) {
 		pam_syslog(pamh, LOG_DEBUG, "Invalid inputs");
@@ -185,6 +188,10 @@ int encrypt_decrypt_data(const pam_handle_t *pamh, int isencrypt,
 	}
 
 	ctx = EVP_CIPHER_CTX_new();
+	if (ctx == NULL) {
+		pam_syslog(pamh, LOG_DEBUG, "EVP_CIPHER_CTX_new failed");
+		return -1;
+	}
 	EVP_CIPHER_CTX_set_padding(ctx, 1);
 
 	// Set key & IV
@@ -256,6 +263,53 @@ FILE *get_temp_file_handle(const pam_handle_t *pamh, char *const tempfilename)
 }
 
 /**
+ * @brief validate metadata header against total file size
+ *
+ * @param[in] pamh - pam handle.
+ * @param[in] mp - parsed metadata header.
+ * @param[in] filesize - total file size in bytes (>= sizeof(*mp)).
+ * @return - 0 for valid header, -1 for invalid header.
+ */
+static int validate_metapass_header(const pam_handle_t *pamh,
+				    const metapassstruct *mp, size_t filesize)
+{
+	if (memcmp(mp->signature, META_PASSWD_SIG, sizeof(META_PASSWD_SIG)) !=
+	    0) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid password file signature");
+		return -1;
+	}
+
+	size_t remaining = filesize - sizeof(*mp);
+	if (mp->hashsize > remaining || mp->hashsize > INT_MAX) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid hashsize");
+		return -1;
+	}
+	remaining -= mp->hashsize;
+	if (mp->ivsize > remaining || mp->ivsize > INT_MAX) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid ivsize");
+		return -1;
+	}
+	remaining -= mp->ivsize;
+	if (mp->datasize > remaining || mp->datasize > INT_MAX) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid datasize");
+		return -1;
+	}
+	remaining -= mp->datasize;
+	if (mp->padsize > remaining ||
+	    mp->padsize > (size_t)INT_MAX - mp->datasize) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid padsize");
+		return -1;
+	}
+	remaining -= mp->padsize;
+	if (mp->macsize > remaining || mp->macsize > EVP_MAX_MD_SIZE) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid macsize");
+		return -1;
+	}
+
+	return 0;
+}
+
+/**
  * @brief updates special password file
  * Function to update the special password file. Stores the password against
  * username in encrypted form along with meta data
@@ -275,6 +329,11 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 	FILE *pwfile = NULL, *opwfile = NULL, *keyfile = NULL;
 	int err = 0, wroteentry = 0;
 	char tempfilename[1024];
+	if (keyfilename == NULL || filename == NULL || forwho == NULL ||
+	    towhat == NULL) {
+		pam_syslog(pamh, LOG_DEBUG, "Invalid inputs");
+		return PAM_AUTHTOK_ERR;
+	}
 	size_t forwholen = strlen(forwho);
 	size_t towhatlen = strlen(towhat);
 	char keybuff[MAX_KEY_SIZE] = { 0 };
@@ -345,7 +404,7 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 	// Update temporary file stat by reading the special password file
 	opwfile = fopen(filename, "r");
 	if (opwfile != NULL) {
-		if (fstat(fileno(opwfile), &st) == -1) {
+		if (fstat(fileno(opwfile), &st) == -1 || st.st_size < 0) {
 			fclose(opwfile);
 			fclose(pwfile);
 			err = 1;
@@ -369,6 +428,15 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 
 	// Step 2: Read existing special password file and decrypt the data.
 	if (opwfilesize) {
+		if (opwfilesize < sizeof(*opwmp)) {
+			pam_syslog(pamh, LOG_DEBUG,
+				   "Invalid password file size %zu",
+				   opwfilesize);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
 		opwfilebuff = malloc(opwfilesize);
 		if (opwfilebuff == NULL) {
 			fclose(opwfile);
@@ -377,23 +445,96 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 			goto done;
 		}
 
-		if (fread(opwfilebuff, 1, opwfilesize, opwfile)) {
-			opwmp = (metapassstruct *)opwfilebuff;
-			opwptext = malloc(opwmp->datasize + opwmp->padsize);
-			if (opwptext == NULL) {
-				free(opwfilebuff);
-				fclose(opwfile);
-				fclose(pwfile);
-				err = 1;
-				goto done;
-			}
-			// User & password pairs are mapped as <user
-			// name>:<password>\n. Add +3 for special chars ':',
-			// '\n' and '\0'.
-			pwptextlen = opwmp->datasize + forwholen + towhatlen +
-				     3 + EVP_CIPHER_block_size(cipher);
-			pwptext = malloc(pwptextlen);
-			if (pwptext == NULL) {
+		if (fread(opwfilebuff, 1, opwfilesize, opwfile) !=
+		    opwfilesize) {
+			pam_syslog(pamh, LOG_DEBUG,
+				   "Failed to read password file");
+			free(opwfilebuff);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+
+		opwmp = (metapassstruct *)opwfilebuff;
+		if (validate_metapass_header(pamh, opwmp, opwfilesize) != 0) {
+			free(opwfilebuff);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+
+		size_t fixed_extra = 3 + (size_t)EVP_CIPHER_block_size(cipher);
+		if (forwholen > SIZE_MAX - fixed_extra ||
+		    towhatlen > SIZE_MAX - fixed_extra - forwholen ||
+		    opwmp->datasize >
+			    SIZE_MAX - (forwholen + towhatlen + fixed_extra)) {
+			pam_syslog(pamh, LOG_DEBUG, "Password buffer overflow");
+			free(opwfilebuff);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+		size_t extra_len = forwholen + towhatlen + fixed_extra;
+
+		opwptext = calloc(1, opwmp->datasize + opwmp->padsize + 1);
+		if (opwptext == NULL) {
+			free(opwfilebuff);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+		// User & password pairs are mapped as <user
+		// name>:<password>\n. Add +3 for special chars ':',
+		// '\n' and '\0'.
+		pwptextlen = opwmp->datasize + extra_len;
+		pwptext = malloc(pwptextlen);
+		if (pwptext == NULL) {
+			free(opwptext);
+			free(opwfilebuff);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+
+		// First get the hashed key to decrypt
+		if (NULL == HMAC(digest, keybuff, keybuffsize,
+				 opwfilebuff + sizeof(*opwmp), opwmp->hashsize,
+				 key, &keylen)) {
+			pam_syslog(pamh, LOG_DEBUG, "Failed to generate key");
+			free(pwptext);
+			free(opwptext);
+			free(opwfilebuff);
+			fclose(opwfile);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+
+		unsigned int tmpmacsize = opwmp->macsize;
+		// Skip decryption if there is no data
+		if (opwmp->datasize != 0) {
+			// Do the decryption
+			if (encrypt_decrypt_data(
+				    pamh, 0, cipher, key, keylen,
+				    opwfilebuff + sizeof(*opwmp) +
+					    opwmp->hashsize,
+				    opwmp->ivsize,
+				    opwfilebuff + sizeof(*opwmp) +
+					    opwmp->hashsize + opwmp->ivsize,
+				    opwmp->datasize + opwmp->padsize, opwptext,
+				    &opwptextlen,
+				    opwfilebuff + sizeof(*opwmp) +
+					    opwmp->hashsize + opwmp->ivsize +
+					    opwmp->datasize + opwmp->padsize,
+				    &tmpmacsize) != 0) {
+				pam_syslog(pamh, LOG_DEBUG,
+					   "Decryption failed");
+				free(pwptext);
 				free(opwptext);
 				free(opwfilebuff);
 				fclose(opwfile);
@@ -401,68 +542,53 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 				err = 1;
 				goto done;
 			}
-
-			// First get the hashed key to decrypt
-			HMAC(digest, keybuff, keybuffsize,
-			     opwfilebuff + sizeof(*opwmp), opwmp->hashsize, key,
-			     &keylen);
-
-			unsigned int tmpmacsize = opwmp->macsize;
-			// Skip decryption if there is no data
-			if (opwmp->datasize != 0) {
-				// Do the decryption
-				if (encrypt_decrypt_data(
-					    pamh, 0, cipher, key, keylen,
-					    opwfilebuff + sizeof(*opwmp) +
-						    opwmp->hashsize,
-					    opwmp->ivsize,
-					    opwfilebuff + sizeof(*opwmp) +
-						    opwmp->hashsize +
-						    opwmp->ivsize,
-					    opwmp->datasize + opwmp->padsize,
-					    opwptext, &opwptextlen,
-					    opwfilebuff + sizeof(*opwmp) +
-						    opwmp->hashsize +
-						    opwmp->ivsize +
-						    opwmp->datasize +
-						    opwmp->padsize,
-					    &tmpmacsize) != 0) {
-					pam_syslog(pamh, LOG_DEBUG,
-						   "Decryption failed");
-					free(pwptext);
-					free(opwptext);
-					free(opwfilebuff);
-					fclose(opwfile);
-					fclose(pwfile);
-					err = 1;
-					goto done;
-				}
-				opwmp->macsize = tmpmacsize;
+			if (opwptextlen != opwmp->datasize) {
+				pam_syslog(pamh, LOG_DEBUG,
+					   "Decrypted data length mismatch");
+				free(pwptext);
+				free(opwptext);
+				free(opwfilebuff);
+				fclose(opwfile);
+				fclose(pwfile);
+				err = 1;
+				goto done;
 			}
+			opwmp->macsize = tmpmacsize;
+		}
 
-			// NULL terminate it, before using it in strtok().
-			opwptext[opwmp->datasize] = '\0';
+		// NULL terminate it, before using it in strtok().
+		opwptext[opwmp->datasize] = '\0';
 
-			linebuff = strtok((char *)opwptext, "\n");
-			// Step 3: Copy the existing user/password pair
-			// to the new buffer, and update the password if user
-			// already exists.
-			while (linebuff != NULL) {
-				if ((!strncmp(linebuff, forwho, forwholen)) &&
-				    (linebuff[forwholen] == ':')) {
-					writtensize += snprintf(
-						(char *)pwptext + writtensize,
-						pwptextlen - writtensize,
-						"%s:%s\n", forwho, towhat);
-					wroteentry = 1;
-				} else {
-					writtensize += snprintf(
-						(char *)pwptext + writtensize,
-						pwptextlen - writtensize,
-						"%s\n", linebuff);
-				}
-				linebuff = strtok(NULL, "\n");
+		linebuff = strtok((char *)opwptext, "\n");
+		// Step 3: Copy the existing user/password pair
+		// to the new buffer, and update the password if user
+		// already exists.
+		while (linebuff != NULL) {
+			int n = 0;
+			if ((!strncmp(linebuff, forwho, forwholen)) &&
+			    (linebuff[forwholen] == ':')) {
+				n = snprintf((char *)pwptext + writtensize,
+					     pwptextlen - writtensize,
+					     "%s:%s\n", forwho, towhat);
+				wroteentry = 1;
+			} else {
+				n = snprintf((char *)pwptext + writtensize,
+					     pwptextlen - writtensize, "%s\n",
+					     linebuff);
 			}
+			if (n < 0 || (size_t)n >= pwptextlen - writtensize) {
+				pam_syslog(pamh, LOG_DEBUG,
+					   "Password buffer write overflow");
+				free(pwptext);
+				free(opwptext);
+				free(opwfilebuff);
+				fclose(opwfile);
+				fclose(pwfile);
+				err = 1;
+				goto done;
+			}
+			writtensize += (size_t)n;
+			linebuff = strtok(NULL, "\n");
 		}
 		// Clear the old password related buffers here, as we are done
 		// with it.
@@ -488,9 +614,18 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 
 	if (!wroteentry) {
 		// Write the new user:password pair at the end.
-		writtensize += snprintf((char *)pwptext + writtensize,
-					pwptextlen - writtensize, "%s:%s\n",
-					forwho, towhat);
+		int n = snprintf((char *)pwptext + writtensize,
+				 pwptextlen - writtensize, "%s:%s\n", forwho,
+				 towhat);
+		if (n < 0 || (size_t)n >= pwptextlen - writtensize) {
+			pam_syslog(pamh, LOG_DEBUG,
+				   "Password buffer write overflow");
+			free(pwptext);
+			fclose(pwfile);
+			err = 1;
+			goto done;
+		}
+		writtensize += (size_t)n;
 	}
 	pwptextlen = writtensize;
 
@@ -505,8 +640,15 @@ int update_pass_special_file(const pam_handle_t *pamh, const char *keyfilename,
 	}
 
 	// Generate hash key, which will be used for encryption.
-	HMAC(digest, keybuff, keybuffsize, hash, EVP_MD_block_size(digest), key,
-	     &keylen);
+	if (NULL == HMAC(digest, keybuff, keybuffsize, hash,
+			 EVP_MD_block_size(digest), key, &keylen)) {
+		pam_syslog(pamh, LOG_DEBUG,
+			   "Key generation failed, bailing out");
+		free(pwptext);
+		fclose(pwfile);
+		err = 1;
+		goto done;
+	}
 	// Generate IV values
 	if (RAND_bytes(iv, EVP_CIPHER_iv_length(cipher)) != 1) {
 		pam_syslog(pamh, LOG_DEBUG,
