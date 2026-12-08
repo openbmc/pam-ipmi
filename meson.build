@@ -45,6 +45,7 @@ pam = compiler.find_library('pam', required: true)
 # Subfolders
 subdir('src/pam_ipmicheck')
 subdir('src/pam_ipmisave')
+subdir('test')
 
 install_data(
     sources: pw_file,
