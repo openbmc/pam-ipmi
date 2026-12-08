@@ -146,7 +146,8 @@ int main(int argc, char **argv)
 	snprintf(fixture, sizeof(fixture), "%s/ipmi_pass_%zu", srcdir,
 		 sizeof(void *) * 8);
 
-	snprintf(tmpdir, sizeof(tmpdir), "/tmp/pam-ipmi-test-%d", (int)getpid());
+	snprintf(tmpdir, sizeof(tmpdir), "/tmp/pam-ipmi-test-%d",
+		 (int)getpid());
 	if (mkdir(tmpdir, 0700) == -1) {
 		fprintf(stderr, "cannot create %s\n", tmpdir);
 		return 1;
@@ -157,7 +158,8 @@ int main(int argc, char **argv)
 	{
 		char keysrc[512];
 		snprintf(keysrc, sizeof(keysrc), "%s/key_file", srcdir);
-		if (copy_file(fixture, passfile) || copy_file(keysrc, keyfile)) {
+		if (copy_file(fixture, passfile) ||
+		    copy_file(keysrc, keyfile)) {
 			cleanup();
 			return 1;
 		}
@@ -216,7 +218,8 @@ int main(int argc, char **argv)
 		CHECK(has_signature(passfile), "new file lacks the signature");
 		rc = update_pass_special_file(NULL, keyfile, passfile, "root",
 					      "0penBmc2");
-		CHECK_EQ_INT(rc, PAM_SUCCESS, "updating a freshly created file");
+		CHECK_EQ_INT(rc, PAM_SUCCESS,
+			     "updating a freshly created file");
 	} else {
 		fprintf(stderr,
 			"    (skipping new-file cases: not running as root)\n");

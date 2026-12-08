@@ -27,28 +27,28 @@
 static int test_failures;
 static int test_count;
 
-#define CHECK(cond, ...)                                                      \
-	do {                                                                  \
-		test_count++;                                                 \
-		if (!(cond)) {                                                \
-			test_failures++;                                      \
-			fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);  \
-			fprintf(stderr, __VA_ARGS__);                         \
-			fprintf(stderr, "\n");                                \
-		}                                                             \
+#define CHECK(cond, ...)                                                       \
+	do {                                                                   \
+		test_count++;                                                  \
+		if (!(cond)) {                                                 \
+			test_failures++;                                       \
+			fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);   \
+			fprintf(stderr, __VA_ARGS__);                          \
+			fprintf(stderr, "\n");                                 \
+		}                                                              \
 	} while (0)
 
-#define CHECK_EQ_INT(got, want, ...)                                          \
-	do {                                                                  \
-		long long g_ = (long long)(got);                              \
-		long long w_ = (long long)(want);                             \
-		test_count++;                                                 \
-		if (g_ != w_) {                                               \
-			test_failures++;                                      \
-			fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);  \
-			fprintf(stderr, __VA_ARGS__);                         \
+#define CHECK_EQ_INT(got, want, ...)                                           \
+	do {                                                                   \
+		long long g_ = (long long)(got);                               \
+		long long w_ = (long long)(want);                              \
+		test_count++;                                                  \
+		if (g_ != w_) {                                                \
+			test_failures++;                                       \
+			fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);   \
+			fprintf(stderr, __VA_ARGS__);                          \
 			fprintf(stderr, " (got %lld, want %lld)\n", g_, w_);   \
-		}                                                             \
+		}                                                              \
 	} while (0)
 
 static inline int test_report(const char *name)
